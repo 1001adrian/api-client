@@ -1,20 +1,78 @@
-# REST API Client / Integration Example
+<div align="center">
 
-[![CI](https://github.com/1001adrian/api-client/actions/workflows/ci.yml/badge.svg)](https://github.com/1001adrian/api-client/actions/workflows/ci.yml)
+# 🔌 API Client
 
-> **About this project:** This is a teaching/study project created in December 2026
-> as portfolio material. It is based on topics commonly taught in Brazilian
-> programming courses and on subjects I teach (web programming, REST APIs,
-> relational databases and C# for beginners). It is not production software,
-> has no clients, and was not developed over months. The robustness features,
-> the Object Calisthenics refactor and the Domain-Driven Design refactor below
-> were all added in December 2026 as study exercises, in the same spirit.
+### Retries, backoff and caching for JSON APIs — without the footguns.
 
-A small, dependency-free (Python standard library only) synchronous JSON REST
-client built on `urllib`, with the pieces a real integration usually needs:
-retries with exponential backoff, per-request timeouts, a TTL cache for GETs,
-typed errors and input validation. The code is organized with tactical
-Domain-Driven Design patterns merged with Jeff Bay's Object Calisthenics.
+[![CI](https://github.com/1001adrian/api-client/actions/workflows/ci.yml/badge.svg)](https://github.com/1001adrian/api-client/actions/workflows/ci.yml) ![Python 3.12](https://img.shields.io/badge/Python-3.12-3776AB?logo=python&logoColor=white) ![41 tests](https://img.shields.io/badge/tests-41%20passing-brightgreen) ![Zero dependencies](https://img.shields.io/badge/dependencies-none%20(stdlib%20only)-blue) ![DDD + Object Calisthenics](https://img.shields.io/badge/design-DDD%20%2B%20Object%20Calisthenics-purple)
+
+</div>
+
+Calling a REST API is easy. Calling it **reliably** is where integrations
+break: transient 500s, rate limits with `Retry-After`, slow endpoints, and
+the classic disaster of retrying a POST and creating the resource twice.
+This client handles all of it — **exponential backoff that respects
+`Retry-After`, per-request timeouts, a TTL cache for GETs, typed errors and
+validation before any network call** — in pure standard library, organized
+as a **DDD bounded context** shaped by **Object Calisthenics**, with **41
+fully offline tests** and CI on every push.
+
+**✨ Highlights**
+
+- 🔁 **Retries with judgment** — only transient failures (network, timeout,
+  408/429/500/502/503/504); POST/PATCH are never retried unless you opt in
+- ⏱️ **`Retry-After` respected** — seconds or HTTP date, capped by `max_delay`
+- 🗄️ **TTL cache for GETs** — thread-safe, bounded, mutation-isolated copies
+- 🧯 **Typed errors** — `NetworkError`, `ApiTimeoutError`, `HttpStatusError`,
+  `InvalidJsonError`, `InvalidRequestError`, all under `ApiError`
+- 🛡️ **Validated before the wire** — base URL, relative paths, header
+  injection (CR/LF), timeouts and payload serializability checked up front
+- 🧪 **Offline by design** — injectable transport, clock and sleeper; tests
+  run against a fake API on localhost
+
+## 🏗️ Architecture
+
+```mermaid
+flowchart TD
+    Caller["Your code"] --> Facade["Interface — client.py<br/>ApiClient facade"]
+    Facade --> App["Application — application.py<br/>RequestExecutor orchestration"]
+    App --> Domain["Domain — domain.py<br/>ApiRequest · RequestExecution · RetryPolicy · RetryService"]
+    App --> Ports["Ports — transport · ResponseRepository"]
+    Ports --> Infra["Infrastructure — infrastructure.py<br/>UrllibTransport · in-memory cache repository"]
+```
+
+The domain decides *whether* to retry; infrastructure only knows *how* to
+send. `urllib` never leaks past its layer.
+
+## ⚡ Try it in 30 seconds
+
+```python
+from client import ApiClient, RetryPolicy
+
+client = ApiClient(
+    "https://jsonplaceholder.typicode.com",
+    timeout=10,
+    retry_policy=RetryPolicy(max_attempts=3, base_delay=0.5, max_delay=8),
+    cache_ttl=60,
+)
+post = client.get_json("/posts/1")
+created = client.post_json("/posts", {"title": "hello", "userId": 1})
+```
+
+```bash
+python3 -m unittest discover -v
+```
+
+> **📌 About this project — proudly, and honestly.** Built in **December
+> 2026** as a teaching/study project and portfolio piece, drawing on subjects
+> I teach (web programming, REST APIs, relational databases, C# for
+> beginners). It is not production software, has no clients, and was not
+> developed over months — the robustness features, the Object Calisthenics
+> refactor and the DDD refactor all happened in that same month, as study
+> exercises. The point is the engineering on display: read the code and judge
+> the design, the tests and the trade-offs for yourself.
+
+---
 
 ## What it demonstrates
 - GET, POST, PUT, PATCH and DELETE with JSON bodies (`get_json`, `post_json`,
