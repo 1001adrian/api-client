@@ -3,13 +3,15 @@
 > as portfolio material. It is based on topics commonly taught in Brazilian
 > programming courses and on subjects I teach (web programming, REST APIs,
 > relational databases and C# for beginners). It is not production software,
-> has no clients, and was not developed over months. The robustness features
-> below were added in December 2026 as a study exercise, in the same spirit.
+> has no clients, and was not developed over months. The robustness features,
+> the Object Calisthenics refactor and the Domain-Driven Design refactor below
+> were all added in December 2026 as study exercises, in the same spirit.
 
 A small, dependency-free (Python standard library only) synchronous JSON REST
 client built on `urllib`, with the pieces a real integration usually needs:
 retries with exponential backoff, per-request timeouts, a TTL cache for GETs,
-typed errors and input validation.
+typed errors and input validation. The code is organized with tactical
+Domain-Driven Design patterns merged with Jeff Bay's Object Calisthenics.
 
 ## What it demonstrates
 - GET, POST, PUT, PATCH and DELETE with JSON bodies (`get_json`, `post_json`,
@@ -31,7 +33,8 @@ typed errors and input validation.
   host and no embedded credentials, paths must be relative, header names and
   values are checked (including CR/LF injection), timeouts and retry/cache
   settings must be sane, and payloads must be JSON serializable
-- Injectable transport, sleep function and clock, so tests run fully offline
+- Injectable transport, sleep function, clock and response repository, so
+  tests run fully offline
 
 ## Usage
 ```python
@@ -74,44 +77,142 @@ The tests spin up a fake HTTP API with `http.server` on an ephemeral
 localhost port (flaky 500s, 429 with `Retry-After`, a slow route, a counting
 route for the cache, an echo route for methods/headers/bodies) plus a
 scripted fake transport for deterministic backoff, `Retry-After` capping,
-cache expiry with a fake clock and validation checks.
+cache expiry with a fake clock and validation checks. A second test module
+covers the domain model directly: value objects, aggregate invariants,
+retry decisions and the response repository.
 
-## Architecture
-- `ApiClient` validates and builds each request, owns the cache and turns a
-  `Response` into a parsed document or a typed error.
-- `Connection` owns the retry loop: it calls the transport, translates
-  `urllib` failures into typed errors and sleeps between attempts according
-  to the `RetryPolicy`. Note that `urllib` raises `HTTPError` for 4xx/5xx;
-  the transport converts that back into a normal `Response` so status
-  handling and retries see the real status code and headers.
-- A transport is any callable receiving an `OutgoingRequest`
-  (`method`, `address`, `headers`, `body`, `timeout`) and returning a
-  `Response` (`status_code`, `headers`, `body`). Production uses
-  `UrllibTransport`; tests inject fakes through the same seam used for
-  mocking in larger codebases. (This seam changed in the December 2026
-  robustness pass: it used to receive just an address and a timeout, which
-  could not express methods, bodies or headers.)
-- `RetryPolicy`, `ResponseCache`, `Headers`, `BaseAddress` and
-  `ResourcePath` each own one concern and validate their own inputs.
+## Bounded context: HTTP integration
+There is exactly one bounded context here, **HTTP integration**: talking to a
+remote JSON API reliably. Inside it, words like *request*, *attempt* and
+*transient failure* have the precise meanings below; outside it (for example
+in a caller's own business domain) they mean nothing in particular. The
+context boundary is the transport seam plus the public `ApiClient` facade:
+callers speak in paths, payloads and parsed JSON documents, the domain
+speaks in requests, attempts and responses, and `urllib` specifics never
+leak past the infrastructure layer. There are no other contexts to map to,
+so there is deliberately no context map, no domain events and no event
+sourcing — inventing them for a client this size would be decoration, not
+design.
 
-## Object Calisthenics refactor (December 2026)
-This project was refactored in December 2026 as a study exercise applying
-Jeff Bay's Object Calisthenics rules, and the robustness pass kept that
-spirit where it helps clarity: no `else` anywhere, small single-purpose
-classes and methods, wrapped/validated primitives instead of bare strings
-and numbers, first-class collections (`Headers`, `ResponseCache`), spelled
-out names and no comments in the code.
+## Ubiquitous language
+The same terms are used in the code, the tests and this README.
 
-Deliberate exceptions, in favor of common sense over purism: data carriers
-(`OutgoingRequest`, `Response`) and exceptions expose plain attributes,
-configuration-heavy classes hold more than two instance variables, the
-parsed JSON document is returned unwrapped so callers can use it directly,
-and the public names keep their established acronyms (`ApiClient`,
-`get_json`, HTTP, JSON).
+| Term in code | Em português | Meaning in this context |
+| --- | --- | --- |
+| request (`ApiRequest`) | requisição | One intended call to the API: method, address, headers, body and timeout, already validated |
+| execution (`RequestExecution`) | execução | The lifecycle of carrying out one request, from first attempt to a final response or failure |
+| attempt (`Attempt`, `AttemptNumber`) | tentativa | One actual send of the request through the transport; an execution has one or more |
+| retry policy (`RetryPolicy`) | política de retry | The configured rules: how many attempts, how long to wait between them, whether non-idempotent methods may repeat |
+| retry decision (`RetryDecision`) | decisão de retry | The verdict after an attempt: try again after a delay, or give up |
+| response (`ApiResponse`) | resposta | What the API answered: status code, headers and body; it parses its own JSON document |
+| cached response (`CachedResponse`) | resposta em cache | A stored GET document that stays fresh until its expiry moment |
+| transient failure | erro transitório | A failure worth retrying: network error, timeout, or HTTP 408, 429, 500, 502, 503, 504 |
+| permanent failure | erro permanente | Any other failure (for example 404 or invalid JSON); retrying would not help |
+| idempotent method | método idempotente | A method that can safely repeat (GET, HEAD, PUT, DELETE, OPTIONS); POST and PATCH are not |
+| document | documento | The parsed JSON value returned to the caller, unwrapped on purpose |
+
+## Tactical patterns
+- **Value objects** validate themselves on construction and compare by
+  value: `HttpMethod` (knows if it is idempotent, cacheable, accepts a
+  payload), `Timeout`, `Headers` (a first-class collection), `BaseAddress`,
+  `ResourcePath`, `EndpointAddress`, `JsonBody`/`RequestBody`, `StatusCode`
+  (knows if it is successful, an error, or a transient failure),
+  `AttemptNumber`, `CacheKey`, `RetryPolicy`, `CachePolicy` and
+  `RetryDecision`. There is no way to build an invalid one and fix it later.
+- **Entities** have identity and a lifecycle: `Attempt` (identified by its
+  number within an execution) and `CachedResponse` (identified by its
+  `CacheKey`, fresh until it expires, handing out mutation-isolated copies
+  of its document).
+- **Aggregates** guard their invariants and are only touched through their
+  root, tell-don't-ask style:
+  - `ApiRequest` is the root over method, address, headers, body and
+    timeout. It refuses, for example, a GET with a body or an address with
+    embedded credentials, and it answers `is_cacheable()`, `cache_key()` and
+    `permits_retry_under(policy)` instead of exposing its internals.
+  - `RequestExecution` is the root over the request and its
+    `AttemptHistory` (another first-class collection). Attempts must be
+    recorded in order, an execution cannot finish before its first attempt,
+    cannot finish twice, and cannot attempt again once finished. The
+    executor tells it to `send_via(transport)` and `finish_with(response)`
+    rather than manipulating its state.
+- **Domain service**: `RetryService` owns the retry rules that belong to no
+  single object — given a request, the attempt just made and its outcome
+  (response or failure), it returns a `RetryDecision`. The policy holds the
+  numbers; the service applies the language (transient vs. permanent,
+  idempotent vs. not, attempts left vs. exhausted).
+- **Repository**: `ResponseRepository` is a port declared in the domain
+  (`find` a fresh cached response by key, `save` a document, `clear`).
+  `InMemoryResponseRepository` in infrastructure implements it with a
+  thread-safe, bounded, TTL-expiring store; the domain never knows it is a
+  dict. `ApiClient` accepts any implementation via `response_repository=`.
+- **Application services**: `ApiClient` runs the use case (build and
+  validate the request, consult the repository, execute, translate the
+  response into a document or a typed error, store cacheable documents) and
+  `RequestExecutor` drives the attempt loop, asking `RetryService` after
+  each attempt and sleeping between retries. `ApiClient` is also the
+  composition root that wires the default infrastructure in.
+- **Anti-corruption layer**: `UrllibTransport` and `TranslatingTransport`
+  translate between the domain and `urllib` — including turning `HTTPError`
+  back into a normal `ApiResponse` (so status handling and retries see the
+  real status code and headers) and `URLError`/timeouts into typed domain
+  errors. A transport is any callable receiving an `ApiRequest` and
+  returning an `ApiResponse`; tests inject fakes through the same seam.
+
+## Layers
+- `domain.py` — value objects, entities, aggregates, `RetryService`, the
+  `ResponseRepository` port and the typed errors. No I/O, no `urllib`
+  requests, no sleeping; it can be tested without any of that.
+- `application.py` — `ApiClient` and `RequestExecutor`, orchestrating the
+  domain through ports.
+- `infrastructure.py` — `UrllibTransport`, `TranslatingTransport` and
+  `InMemoryResponseRepository`.
+- `client.py` — the public facade re-exporting the names above, plus the
+  `__main__` demo. The public API did not change in the DDD refactor:
+  `OutgoingRequest`, `Response` and `Connection` remain as aliases of
+  `ApiRequest`, `ApiResponse` and an executor pre-wired with the translating
+  transport. One internal name did change: `ResponseCache` became
+  `InMemoryResponseRepository`, because that is what it is. A request is
+  also now built and validated before the cache is consulted, so an invalid
+  per-request timeout or header is rejected even on a cache hit.
+
+## Object Calisthenics, merged with DDD
+This project was refactored in December 2026 applying Jeff Bay's Object
+Calisthenics, and the DDD refactor kept the rules where they reinforce the
+domain model — several of them point the same way: wrapping primitives
+(rule 3) is exactly how value objects are born, first-class collections
+(rule 4) became `Headers` and `AttemptHistory`, and no getters/setters
+(rule 9) is tell-don't-ask on the aggregates. Also kept: no `else` anywhere
+(rule 2), small single-purpose classes and methods (rules 1 and 7 as far as
+practical), spelled-out names (rule 6) and no comments in the code — the
+ubiquitous language carries the explanation instead.
+
+Deliberate relaxations, documented rather than hidden:
+- One dot per line (rule 5) and one level of indentation per method
+  (rule 1) are followed as a guideline, not a law; a few orchestration
+  methods chain a call or nest a loop with a condition where splitting
+  further would obscure the flow.
+- No class with more than two instance variables (rule 8) does not survive
+  contact with aggregates and policies: `ApiRequest`, `RetryPolicy` and the
+  repository legitimately hold several value objects. The spirit — no
+  grab-bag state — is kept by making each field a named domain concept.
+- No getters (rule 9) is relaxed at the seams: exceptions expose
+  `status_code`/`address`/`response_body`, a transport reads
+  `method`/`address`/`headers`/`body`/`timeout` off the request and
+  `status_code`/`headers`/`body` off the response, and a few value objects
+  expose their value (`Timeout.seconds()`, `RetryDecision.delay_seconds()`).
+  Inside the domain, behavior is asked for, not data.
+- The parsed JSON document is returned unwrapped so callers can use it
+  directly, and the public names keep their established acronyms
+  (`ApiClient`, `get_json`, HTTP, JSON).
 
 ## Limitations
 - Synchronous only; no streaming, multipart uploads or non-JSON bodies
 - The cache is per-process memory: no persistence, no shared cache, and no
-  HTTP cache semantics (`ETag`, `Cache-Control`) beyond the fixed TTL
+  HTTP cache semantics (`ETag`, `Cache-Control`) beyond the fixed TTL. The
+  repository port would allow a persistent implementation, but none exists
 - Authentication is just headers you pass in; there is no OAuth/token refresh
 - Retry-After is honored up to `max_delay`, never beyond it
+- As DDD, this is deliberately small: one bounded context, aggregates whose
+  identity is the object instance (no generated IDs), no domain events, no
+  CQRS. The patterns earn their place by protecting invariants and naming
+  the retry/cache rules; anything heavier would be study theater
