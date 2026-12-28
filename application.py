@@ -139,7 +139,15 @@ class ApiClient:
 
     def __document_from(self, request, response):
         response.raise_if_error(request.address)
+        self.__invalidate_after_mutation(request, response)
         document = response.document(request.address)
         if request.is_cacheable() and response.is_successful():
             self.__response_repository.save(request.cache_key(), document)
         return document
+
+    def __invalidate_after_mutation(self, request, response):
+        if not request.mutates_resource():
+            return
+        if not response.is_successful():
+            return
+        self.__response_repository.invalidate(request.cache_key())

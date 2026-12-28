@@ -339,6 +339,67 @@ class TestRetryAndValidationWithFakeTransport(unittest.TestCase):
         self.assertEqual(client.get_json("/things"), {"items": [2]})
         self.assertEqual(len(transport.requests), 2)
 
+    def test_put_invalidates_cached_get_for_same_resource(self):
+        transport = ScriptedTransport(
+            [
+                json_response(200, {"id": 1, "title": "before"}),
+                json_response(200, {"id": 1, "title": "after"}),
+                json_response(200, {"id": 1, "title": "after"}),
+            ]
+        )
+        client = self.make_client(transport, cache_ttl=60)
+        self.assertEqual(client.get_json("/things/1"), {"id": 1, "title": "before"})
+        self.assertEqual(client.get_json("/things/1"), {"id": 1, "title": "before"})
+        self.assertEqual(
+            client.put_json("/things/1", {"title": "after"}),
+            {"id": 1, "title": "after"},
+        )
+        self.assertEqual(client.get_json("/things/1"), {"id": 1, "title": "after"})
+        self.assertEqual(
+            [request.method for request in transport.requests],
+            ["GET", "PUT", "GET"],
+        )
+
+    def test_delete_invalidates_cached_get_for_same_resource(self):
+        transport = ScriptedTransport(
+            [
+                json_response(200, {"id": 1, "title": "before"}),
+                json_response(200, {"deleted": True}),
+                json_response(404, {"error": "not found"}),
+            ]
+        )
+        client = self.make_client(transport, cache_ttl=60)
+        self.assertEqual(client.get_json("/things/1"), {"id": 1, "title": "before"})
+        self.assertEqual(client.delete_json("/things/1"), {"deleted": True})
+        with self.assertRaises(HttpStatusError):
+            client.get_json("/things/1")
+        self.assertEqual(
+            [request.method for request in transport.requests],
+            ["GET", "DELETE", "GET"],
+        )
+
+    def test_failed_mutation_keeps_cache_and_unrelated_entries_survive(self):
+        transport = ScriptedTransport(
+            [
+                json_response(200, {"id": 1}),
+                json_response(200, {"id": 2}),
+                json_response(404, {"error": "not found"}),
+                json_response(200, {"id": 1, "title": "after"}),
+            ]
+        )
+        client = self.make_client(transport, cache_ttl=60)
+        self.assertEqual(client.get_json("/things/1"), {"id": 1})
+        self.assertEqual(client.get_json("/other/2"), {"id": 2})
+        with self.assertRaises(HttpStatusError):
+            client.put_json("/things/1", {"title": "after"})
+        self.assertEqual(client.get_json("/things/1"), {"id": 1})
+        self.assertEqual(
+            client.put_json("/things/1", {"title": "after"}),
+            {"id": 1, "title": "after"},
+        )
+        self.assertEqual(client.get_json("/other/2"), {"id": 2})
+        self.assertEqual(len(transport.requests), 4)
+
     def test_request_carries_method_address_headers_body_and_timeout(self):
         transport = ScriptedTransport([json_response(200, {"ok": True})])
         client = self.make_client(transport, timeout=5, headers={"Authorization": "Bearer token"})

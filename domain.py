@@ -67,6 +67,9 @@ class HttpMethod:
     def is_cacheable(self):
         return self.__name == "GET"
 
+    def mutates_resource(self):
+        return self.__name in ("POST", "PUT", "PATCH", "DELETE")
+
     def __str__(self):
         return self.__name
 
@@ -202,6 +205,25 @@ class EndpointAddress:
             raise InvalidRequestError("address must not embed credentials; use headers instead")
         self.__text = str(text)
 
+    def is_related_to(self, other):
+        if not isinstance(other, EndpointAddress):
+            return False
+        if self.__origin() != other.__origin():
+            return False
+        own_segments = self.__path_segments()
+        other_segments = other.__path_segments()
+        shared_length = min(len(own_segments), len(other_segments))
+        return own_segments[:shared_length] == other_segments[:shared_length]
+
+    def __origin(self):
+        parsed = urlparse(self.__text)
+        return (parsed.scheme, parsed.netloc)
+
+    def __path_segments(self):
+        parsed = urlparse(self.__text)
+        segments = parsed.path.split("/")
+        return tuple(segment for segment in segments if segment)
+
     def __str__(self):
         return self.__text
 
@@ -288,6 +310,11 @@ class CacheKey:
         self.__address = EndpointAddress(address)
         self.__headers = headers
 
+    def is_affected_by(self, other):
+        if not isinstance(other, CacheKey):
+            return False
+        return self.__address.is_related_to(other.__address)
+
     def __eq__(self, other):
         if not isinstance(other, CacheKey):
             return False
@@ -340,6 +367,9 @@ class ApiRequest:
 
     def is_cacheable(self):
         return self.__method.is_cacheable()
+
+    def mutates_resource(self):
+        return self.__method.mutates_resource()
 
     def has_body(self):
         return self.__body.is_present()
@@ -664,6 +694,9 @@ class ResponseRepository(ABC):
     @abstractmethod
     def save(self, key, document):
         raise NotImplementedError
+
+    def invalidate(self, key):
+        self.clear()
 
     @abstractmethod
     def clear(self):

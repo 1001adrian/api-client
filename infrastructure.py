@@ -100,6 +100,15 @@ class InMemoryResponseRepository(ResponseRepository):
         while self.__cache_policy.exceeds_capacity(len(self.__entries)):
             self.__entries.popitem(last=False)
 
+    def invalidate(self, key):
+        with self.__lock:
+            self.__remove_affected(key)
+
+    def __remove_affected(self, key):
+        for cached_key in list(self.__entries):
+            if cached_key.is_affected_by(key):
+                del self.__entries[cached_key]
+
     def clear(self):
         with self.__lock:
             self.__entries.clear()
