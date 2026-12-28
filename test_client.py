@@ -404,6 +404,40 @@ class TestRetryAndValidationWithFakeTransport(unittest.TestCase):
         self.assertEqual(client.get_json("/other/2"), {"id": 2})
         self.assertEqual(len(transport.requests), 4)
 
+    def test_timed_out_mutation_invalidates_cached_get(self):
+        transport = ScriptedTransport(
+            [
+                json_response(200, {"id": 1, "title": "before"}),
+                TimeoutError("timed out"),
+                TimeoutError("timed out"),
+                TimeoutError("timed out"),
+                json_response(200, {"id": 1, "title": "after"}),
+            ]
+        )
+        client = self.make_client(transport, cache_ttl=60)
+        self.assertEqual(client.get_json("/things/1"), {"id": 1, "title": "before"})
+        with self.assertRaises(ApiTimeoutError):
+            client.put_json("/things/1", {"title": "after"})
+        self.assertEqual(client.get_json("/things/1"), {"id": 1, "title": "after"})
+        self.assertEqual(
+            [request.method for request in transport.requests],
+            ["GET", "PUT", "PUT", "PUT", "GET"],
+        )
+
+    def test_no_store_response_is_not_cached(self):
+        transport = ScriptedTransport(
+            [
+                json_response(200, {"id": 1}, {"Cache-Control": "no-store"}),
+                json_response(200, {"id": 2}, {"Cache-Control": "private, max-age=60"}),
+                json_response(200, {"id": 3}),
+            ]
+        )
+        client = self.make_client(transport, cache_ttl=60)
+        self.assertEqual(client.get_json("/things/1"), {"id": 1})
+        self.assertEqual(client.get_json("/things/1"), {"id": 2})
+        self.assertEqual(client.get_json("/things/1"), {"id": 3})
+        self.assertEqual(len(transport.requests), 3)
+
     def test_request_carries_method_address_headers_body_and_timeout(self):
         transport = ScriptedTransport([json_response(200, {"ok": True})])
         client = self.make_client(transport, timeout=5, headers={"Authorization": "Bearer token"})

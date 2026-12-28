@@ -108,7 +108,12 @@ class ApiClient:
         cached = self.__cached_document(request)
         if cached is not None:
             return cached.document()
-        response = self.__executor(request)
+        try:
+            response = self.__executor(request)
+        except (ApiTimeoutError, NetworkError):
+            if request.mutates_resource():
+                self.__response_repository.invalidate(request.cache_key())
+            raise
         return self.__document_from(request, response)
 
     def __build_request(self, method, path, payload, timeout, headers):
@@ -142,7 +147,7 @@ class ApiClient:
         response.raise_if_error(request.address)
         self.__invalidate_after_mutation(request, response)
         document = response.document(request.address)
-        if request.is_cacheable() and response.is_successful():
+        if request.is_cacheable() and response.is_successful() and not response.forbids_storage():
             self.__response_repository.save(request.cache_key(), document)
         return document
 

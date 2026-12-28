@@ -406,6 +406,13 @@ class ApiResponse:
     def is_successful(self):
         return self.__status_code.is_successful()
 
+    def forbids_storage(self):
+        directives = {
+            part.strip().split("=", 1)[0]
+            for part in str(self.__headers.get("cache-control", "")).lower().split(",")
+        }
+        return bool(directives & {"no-store", "no-cache", "private"})
+
     def indicates_transient_failure(self):
         return self.__status_code.indicates_transient_failure()
 
