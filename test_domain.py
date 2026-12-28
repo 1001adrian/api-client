@@ -66,7 +66,8 @@ class TestValueObjects(unittest.TestCase):
         self.assertEqual(merged.as_dict(), {"Accept": "application/json", "X-Test": "yes"})
         self.assertEqual(headers.as_dict(), {"Accept": "application/json"})
         self.assertEqual(Headers({"accept": "application/json"}).cache_key(), headers.cache_key())
-        self.assertEqual(merged.with_default("Accept", "text/html").as_dict()["Accept"], "application/json")
+        with_default = merged.with_default("Accept", "text/html")
+        self.assertEqual(with_default.as_dict()["Accept"], "application/json")
 
     def test_status_code_classifies_itself(self):
         self.assertTrue(StatusCode(200).is_successful())
@@ -129,7 +130,8 @@ class TestRetryService(unittest.TestCase):
 
     def test_permanent_response_and_non_transient_failure_are_not_retried(self):
         service = self.make_service()
-        self.assertFalse(service.decide_after_response(make_request(), 1, json_response(404)).should_retry())
+        decision = service.decide_after_response(make_request(), 1, json_response(404))
+        self.assertFalse(decision.should_retry())
         failure = InvalidJsonError("bad json")
         self.assertFalse(service.decide_after_failure(make_request(), 1, failure).should_retry())
 
@@ -138,11 +140,13 @@ class TestRetryService(unittest.TestCase):
         failure = NetworkError("down")
         self.assertTrue(service.decide_after_failure(make_request(), 1, failure).should_retry())
         self.assertFalse(service.decide_after_failure(make_request(), 3, failure).should_retry())
-        self.assertFalse(service.decide_after_response(make_request(), 3, json_response(503)).should_retry())
+        decision = service.decide_after_response(make_request(), 3, json_response(503))
+        self.assertFalse(decision.should_retry())
 
     def test_non_idempotent_request_is_only_retried_when_policy_opts_in(self):
         post = make_request("POST", body=b"{}")
-        self.assertFalse(self.make_service().decide_after_response(post, 1, json_response(500)).should_retry())
+        decision = self.make_service().decide_after_response(post, 1, json_response(500))
+        self.assertFalse(decision.should_retry())
         opted_in = self.make_service(retry_non_idempotent=True)
         self.assertTrue(opted_in.decide_after_response(post, 1, json_response(500)).should_retry())
 

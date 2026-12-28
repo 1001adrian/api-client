@@ -4,8 +4,8 @@ import random
 import re
 from abc import ABC
 from abc import abstractmethod
+from datetime import UTC
 from datetime import datetime
-from datetime import timezone
 from email.utils import parsedate_to_datetime
 from urllib.parse import urlparse
 
@@ -181,7 +181,8 @@ class ResourcePath:
         if not isinstance(text, str):
             raise InvalidRequestError(f"path must be a string, got {text!r}")
         if any(character.isspace() or ord(character) < 32 for character in text):
-            raise InvalidRequestError(f"path must not contain whitespace or control characters: {text!r}")
+            message = f"path must not contain whitespace or control characters: {text!r}"
+            raise InvalidRequestError(message)
         if "://" in text:
             raise InvalidRequestError(f"path must be relative to the base_url, got {text!r}")
         self.__text = text.lstrip("/")
@@ -437,8 +438,8 @@ class ApiResponse:
         if moment is None:
             return None
         if moment.tzinfo is None:
-            moment = moment.replace(tzinfo=timezone.utc)
-        return max(0.0, (moment - datetime.now(timezone.utc)).total_seconds())
+            moment = moment.replace(tzinfo=UTC)
+        return max(0.0, (moment - datetime.now(UTC)).total_seconds())
 
     def __repr__(self):
         return f"ApiResponse({self.__status_code})"
@@ -656,7 +657,8 @@ class CachePolicy:
     def __init__(self, ttl_seconds, max_entries):
         validated_non_negative("cache_ttl", ttl_seconds)
         if isinstance(max_entries, bool) or not isinstance(max_entries, int) or max_entries < 1:
-            raise InvalidRequestError(f"cache_max_entries must be a positive integer, got {max_entries!r}")
+            message = f"cache_max_entries must be a positive integer, got {max_entries!r}"
+            raise InvalidRequestError(message)
         self.__ttl_seconds = ttl_seconds
         self.__max_entries = max_entries
 

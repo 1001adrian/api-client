@@ -108,7 +108,8 @@ class FakeApiHandler(BaseHTTPRequestHandler):
         self.__send_json(200, {"id": 1, "title": "hello"})
 
     def __send_json(self, status, document, extra_headers=None):
-        self.__send_bytes(status, json.dumps(document).encode("utf-8"), "application/json", extra_headers)
+        body = json.dumps(document).encode("utf-8")
+        self.__send_bytes(status, body, "application/json", extra_headers)
 
     def __send_bytes(self, status, body, content_type, extra_headers=None):
         try:
@@ -280,7 +281,9 @@ class TestRetryAndValidationWithFakeTransport(unittest.TestCase):
     def make_client(self, transport, sleeper=None, **overrides):
         options = {
             "transport": transport,
-            "retry_policy": RetryPolicy(max_attempts=3, base_delay=0.1, max_delay=10, backoff_factor=2),
+            "retry_policy": RetryPolicy(
+                max_attempts=3, base_delay=0.1, max_delay=10, backoff_factor=2
+            ),
             "cache_ttl": 0,
             "sleep": sleeper or RecordingSleeper(),
         }
@@ -330,7 +333,8 @@ class TestRetryAndValidationWithFakeTransport(unittest.TestCase):
 
     def test_cache_uses_injected_clock_and_isolates_mutations(self):
         clock = FakeClock()
-        transport = ScriptedTransport([json_response(200, {"items": [1]}), json_response(200, {"items": [2]})])
+        outcomes = [json_response(200, {"items": [1]}), json_response(200, {"items": [2]})]
+        transport = ScriptedTransport(outcomes)
         client = self.make_client(transport, cache_ttl=10, clock=clock)
         first = client.get_json("/things")
         first["items"].append(99)
@@ -434,7 +438,14 @@ class TestRetryAndValidationWithFakeTransport(unittest.TestCase):
         self.assertEqual(transport.requests, [])
 
     def test_typed_errors_share_api_error_base(self):
-        for error_type in (NetworkError, ApiTimeoutError, HttpStatusError, InvalidJsonError, InvalidRequestError):
+        error_types = (
+            NetworkError,
+            ApiTimeoutError,
+            HttpStatusError,
+            InvalidJsonError,
+            InvalidRequestError,
+        )
+        for error_type in error_types:
             self.assertTrue(issubclass(error_type, ApiError))
 
 

@@ -74,7 +74,8 @@ class ApiClient:
     ):
         self.__base_address = BaseAddress(base_url)
         self.__default_timeout = Timeout(timeout)
-        self.__default_headers = Headers({"Accept": "application/json"}).merged_with(Headers(headers))
+        default_headers = Headers({"Accept": "application/json"})
+        self.__default_headers = default_headers.merged_with(Headers(headers))
         self.__executor = RequestExecutor(
             TranslatingTransport(transport or UrllibTransport()),
             RetryService(retry_policy or RetryPolicy()),
