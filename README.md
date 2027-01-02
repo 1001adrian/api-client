@@ -4,7 +4,7 @@
 
 ### Retries, backoff and caching for JSON APIs — without the footguns.
 
-[![CI](https://github.com/1001adrian/api-client/actions/workflows/ci.yml/badge.svg)](https://github.com/1001adrian/api-client/actions/workflows/ci.yml) ![Python 3.12](https://img.shields.io/badge/Python-3.12-3776AB?logo=python&logoColor=white) ![41 tests](https://img.shields.io/badge/tests-41%20passing-brightgreen) ![Zero dependencies](https://img.shields.io/badge/dependencies-none%20(stdlib%20only)-blue) ![DDD + Object Calisthenics](https://img.shields.io/badge/design-DDD%20%2B%20Object%20Calisthenics-purple)
+[![CI](https://github.com/1001adrian/api-client/actions/workflows/ci.yml/badge.svg)](https://github.com/1001adrian/api-client/actions/workflows/ci.yml) ![Python 3.12](https://img.shields.io/badge/Python-3.12-3776AB?logo=python&logoColor=white) ![58 tests](https://img.shields.io/badge/tests-58%20passing-brightgreen) ![Zero dependencies](https://img.shields.io/badge/dependencies-none%20(stdlib%20only)-blue) ![DDD + Object Calisthenics](https://img.shields.io/badge/design-DDD%20%2B%20Object%20Calisthenics-purple)
 
 </div>
 
@@ -14,7 +14,7 @@ the classic disaster of retrying a POST and creating the resource twice.
 This client handles all of it — **exponential backoff that respects
 `Retry-After`, per-request timeouts, a TTL cache for GETs, typed errors and
 validation before any network call** — in pure standard library, organized
-as a **DDD bounded context** shaped by **Object Calisthenics**, with **41
+as a **DDD bounded context** shaped by **Object Calisthenics**, with **58
 fully offline tests** and CI on every push.
 
 **✨ Highlights**
@@ -24,7 +24,11 @@ fully offline tests** and CI on every push.
 - ⏱️ **`Retry-After` respected** — seconds or HTTP date, capped by `max_delay`
 - 🗄️ **TTL cache for GETs** — thread-safe, bounded, mutation-isolated copies
 - 🧯 **Typed errors** — `NetworkError`, `ApiTimeoutError`, `HttpStatusError`,
-  `InvalidJsonError`, `InvalidRequestError`, all under `ApiError`
+  `InvalidJsonError`, `InvalidRequestError`, `ResponseTooLargeError`, all
+  under `ApiError`
+- 🔀 **Redirects without credential leaks** — `Authorization`/`Cookie` are
+  stripped when a redirect crosses origins, and https→http downgrades,
+  foreign schemes and credential-embedding redirect targets are refused
 - 🛡️ **Validated before the wire** — base URL, relative paths, header
   injection (CR/LF), timeouts and payload serializability checked up front
 - 🧪 **Offline by design** — injectable transport, clock and sleeper; tests
@@ -83,17 +87,29 @@ python3 -m unittest discover -v
   `max_delay`. Non-idempotent methods (POST, PATCH) are not retried unless
   the policy opts in with `retry_non_idempotent=True`, so a retry cannot
   silently create a resource twice.
-- Timeout configurable per client and per request
+- Redirects are followed safely: credentials (`Authorization`, `Cookie`,
+  `Proxy-Authorization`) never cross origins, https is never downgraded to
+  http, and a redirect that cannot be followed surfaces as
+  `HttpStatusError` instead of a silent `None`. Response bodies are capped
+  at 10 MiB (`ResponseTooLargeError` beyond that), so a hostile or broken
+  server cannot exhaust memory
+- Timeout configurable per client and per request (finite, up to 24h)
 - In-memory cache with TTL for successful GET responses (thread-safe,
   bounded size, mutation-isolated copies, `clear_cache()`; `cache_ttl=0`
-  disables it)
+  disables it). Responses marked `no-store`/`no-cache`/`private`,
+  `Vary: *` or carrying `Set-Cookie` are never stored, and a mutation whose
+  outcome is unknown (timeout, network error, transient 5xx) invalidates
+  the cached entries it may have changed
 - Typed errors, all under `ApiError`: `NetworkError`, `ApiTimeoutError`,
   `HttpStatusError` (with `status_code`, `address` and `response_body`),
-  `InvalidJsonError` and `InvalidRequestError`
+  `InvalidJsonError`, `InvalidRequestError` and `ResponseTooLargeError`
 - Validation before any network call: base URL must be `http`/`https` with a
-  host and no embedded credentials, paths must be relative, header names and
-  values are checked (including CR/LF injection), timeouts and retry/cache
-  settings must be sane, and payloads must be JSON serializable
+  host and no embedded credentials, paths must be relative percent-encoded
+  ASCII without dot segments (`..`, including encoded forms) or fragments,
+  header names and values are checked (including CR/LF injection and
+  non-Latin-1 values the wire cannot carry), timeouts and retry/cache
+  settings must be finite and sane, and payloads must be JSON serializable
+  without lone surrogates
 - Injectable transport, sleep function, clock and response repository, so
   tests run fully offline
 
@@ -269,8 +285,11 @@ Deliberate relaxations, documented rather than hidden:
 ## Limitations
 - Synchronous only; no streaming, multipart uploads or non-JSON bodies
 - The cache is per-process memory: no persistence, no shared cache, and no
-  HTTP cache semantics (`ETag`, `Cache-Control`) beyond the fixed TTL. The
-  repository port would allow a persistent implementation, but none exists
+  revalidation semantics (`ETag`, `max-age`) beyond the fixed TTL and the
+  storage refusals above. The repository port would allow a persistent
+  implementation, but none exists
+- Response bodies over 10 MiB are rejected rather than streamed; there is
+  no total-deadline across a slow-dripping body beyond the socket timeout
 - Authentication is just headers you pass in; there is no OAuth/token refresh
 - Retry-After is honored up to `max_delay`, never beyond it
 - As DDD, this is deliberately small: one bounded context, aggregates whose

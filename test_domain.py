@@ -1,5 +1,6 @@
 import json
 import unittest
+from urllib.request import Request
 
 from application import ApiClient
 from domain import ApiError
@@ -18,10 +19,12 @@ from domain import NetworkError
 from domain import RequestExecution
 from domain import ResponseRepository
 from domain import RetryPolicy
+from domain import ResponseTooLargeError
 from domain import RetryService
 from domain import StatusCode
 from domain import Timeout
 from infrastructure import InMemoryResponseRepository
+from infrastructure import SafeRedirectHandler
 
 
 def make_request(method="GET", headers=None, body=None):
@@ -56,7 +59,7 @@ class TestValueObjects(unittest.TestCase):
     def test_timeout_validates_itself(self):
         self.assertEqual(Timeout(2).seconds(), 2)
         self.assertEqual(Timeout(2), Timeout(2))
-        for invalid in (0, -1, "2", True):
+        for invalid in (0, -1, "2", True, float("nan"), float("inf"), 90000):
             with self.assertRaises(InvalidRequestError):
                 Timeout(invalid)
 
@@ -68,10 +71,15 @@ class TestValueObjects(unittest.TestCase):
         self.assertEqual(Headers({"accept": "application/json"}).cache_key(), headers.cache_key())
         with_default = merged.with_default("Accept", "text/html")
         self.assertEqual(with_default.as_dict()["Accept"], "application/json")
+        self.assertEqual(Headers({"X-Test": "café"}).as_dict(), {"X-Test": "café"})
+        with self.assertRaises(InvalidRequestError):
+            Headers({"X-Test": "valor-🔑"})
 
     def test_status_code_classifies_itself(self):
         self.assertTrue(StatusCode(200).is_successful())
         self.assertTrue(StatusCode(404).is_error())
+        self.assertTrue(StatusCode(302).is_error())
+        self.assertFalse(StatusCode(204).is_error())
         self.assertFalse(StatusCode(404).indicates_transient_failure())
         for transient in (408, 429, 500, 502, 503, 504):
             self.assertTrue(StatusCode(transient).indicates_transient_failure())
@@ -115,6 +123,41 @@ class TestApiResponse(unittest.TestCase):
         self.assertIsNone(ApiResponse(204, {}, b"").document("https://example.test"))
         with self.assertRaises(InvalidJsonError):
             ApiResponse(200, {}, b"not json").document("https://example.test")
+
+
+class TestSafeRedirectHandler(unittest.TestCase):
+    def redirect(self, origin, target):
+        request = Request(
+            origin,
+            headers={"Authorization": "Bearer token", "Cookie": "session=abc"},
+        )
+        handler = SafeRedirectHandler()
+        return handler.redirect_request(request, None, 302, "Found", {}, target)
+
+    def test_https_downgrade_and_foreign_schemes_are_refused(self):
+        self.assertIsNone(
+            self.redirect("https://example.test/x", "http://example.test/y")
+        )
+        self.assertIsNone(self.redirect("https://example.test/x", "file:///etc/passwd"))
+        self.assertIsNone(
+            self.redirect("https://example.test/x", "https://user:pass@other.test/y")
+        )
+
+    def test_cross_origin_redirect_strips_credentials_same_origin_keeps_them(self):
+        crossed = self.redirect("https://example.test/x", "https://other.test/y")
+        self.assertNotIn("Authorization", crossed.headers)
+        self.assertNotIn("Cookie", crossed.headers)
+        kept = self.redirect("https://example.test/x", "https://example.test/y")
+        self.assertEqual(kept.headers["Authorization"], "Bearer token")
+
+
+class TestResponseLimits(unittest.TestCase):
+    def test_oversized_body_is_rejected_and_personalized_responses_forbid_storage(self):
+        with self.assertRaises(ResponseTooLargeError):
+            ApiResponse(200, {}, b"x" * (10 * 1024 * 1024 + 1))
+        self.assertTrue(ApiResponse(200, {"Vary": "*"}, b"{}").forbids_storage())
+        self.assertTrue(ApiResponse(200, {"Set-Cookie": "s=1"}, b"{}").forbids_storage())
+        self.assertFalse(ApiResponse(200, {}, b"{}").forbids_storage())
 
 
 class TestRetryService(unittest.TestCase):

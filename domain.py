@@ -1,5 +1,6 @@
 import copy
 import json
+import math
 import random
 import re
 from abc import ABC
@@ -7,12 +8,15 @@ from abc import abstractmethod
 from datetime import UTC
 from datetime import datetime
 from email.utils import parsedate_to_datetime
+from urllib.parse import unquote
 from urllib.parse import urlparse
 
 IDEMPOTENT_METHODS = frozenset({"GET", "HEAD", "PUT", "DELETE", "OPTIONS"})
 SUPPORTED_METHODS = frozenset({"GET", "HEAD", "POST", "PUT", "PATCH", "DELETE"})
 TRANSIENT_STATUS_CODES = frozenset({408, 429, 500, 502, 503, 504})
 HEADER_NAME_PATTERN = re.compile(r"^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$")
+MAX_RESPONSE_BODY_BYTES = 10 * 1024 * 1024
+MAX_TIMEOUT_SECONDS = 24 * 60 * 60
 
 
 class ApiError(Exception):
@@ -35,6 +39,10 @@ class InvalidJsonError(ApiError):
     pass
 
 
+class ResponseTooLargeError(ApiError):
+    pass
+
+
 class HttpStatusError(ApiError):
     def __init__(self, status_code, address, response_body=b""):
         super().__init__(f"HTTP {status_code} from {address}")
@@ -46,6 +54,8 @@ class HttpStatusError(ApiError):
 def validated_non_negative(name, value):
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         raise InvalidRequestError(f"{name} must be a number, got {value!r}")
+    if not math.isfinite(value):
+        raise InvalidRequestError(f"{name} must be a finite number, got {value!r}")
     if value < 0:
         raise InvalidRequestError(f"{name} must not be negative, got {value!r}")
     return value
@@ -87,8 +97,9 @@ class Timeout:
     def __init__(self, seconds):
         if isinstance(seconds, bool) or not isinstance(seconds, (int, float)):
             raise InvalidRequestError(f"timeout must be a number of seconds, got {seconds!r}")
-        if seconds <= 0:
-            raise InvalidRequestError(f"timeout must be positive, got {seconds!r}")
+        if not math.isfinite(seconds) or seconds <= 0 or seconds > MAX_TIMEOUT_SECONDS:
+            message = f"timeout must be 0 to {MAX_TIMEOUT_SECONDS} seconds, got {seconds!r}"
+            raise InvalidRequestError(message)
         self.__seconds = seconds
 
     def seconds(self):
@@ -115,8 +126,13 @@ class Headers:
             raise InvalidRequestError(f"invalid header name: {name!r}")
         if not isinstance(value, str):
             raise InvalidRequestError(f"header {name!r} value must be a string, got {value!r}")
-        if any(ord(character) < 32 or ord(character) == 127 for character in value):
-            raise InvalidRequestError(f"header {name!r} value contains control characters")
+        unprintable = any(
+            ord(character) < 32 or 127 <= ord(character) < 160 or ord(character) > 255
+            for character in value
+        )
+        if unprintable:
+            message = f"header {name!r} value must be printable Latin-1 text"
+            raise InvalidRequestError(message)
         self.__entries[name.lower()] = (name, value)
 
     def merged_with(self, other):
@@ -147,8 +163,11 @@ class BaseAddress:
     def __init__(self, text):
         if not isinstance(text, str) or not text.strip():
             raise InvalidRequestError(f"base_url must be a non-empty string, got {text!r}")
-        if any(character.isspace() for character in text):
-            raise InvalidRequestError(f"base_url must not contain whitespace: {text!r}")
+        if any(ord(character) <= 32 or ord(character) >= 127 for character in text):
+            message = f"base_url must be printable ASCII, percent-encoded: {text!r}"
+            raise InvalidRequestError(message)
+        if "\\" in text:
+            raise InvalidRequestError(f"base_url must not contain backslashes: {text!r}")
         parsed = urlparse(text)
         if parsed.scheme not in ("http", "https"):
             raise InvalidRequestError(f"base_url must use http or https: {text!r}")
@@ -180,11 +199,18 @@ class ResourcePath:
     def __init__(self, text):
         if not isinstance(text, str):
             raise InvalidRequestError(f"path must be a string, got {text!r}")
-        if any(character.isspace() or ord(character) < 32 for character in text):
-            message = f"path must not contain whitespace or control characters: {text!r}"
+        if any(ord(character) <= 32 or ord(character) >= 127 for character in text):
+            message = f"path must be printable ASCII without whitespace, percent-encoded: {text!r}"
             raise InvalidRequestError(message)
         if "://" in text:
             raise InvalidRequestError(f"path must be relative to the base_url, got {text!r}")
+        if "\\" in text or "#" in text:
+            raise InvalidRequestError(f"path must not contain backslashes or a fragment: {text!r}")
+        decoded_path = unquote(text.split("?", 1)[0])
+        if "\\" in decoded_path or any(
+            segment in (".", "..") for segment in decoded_path.split("/")
+        ):
+            raise InvalidRequestError(f"path must not contain dot segments: {text!r}")
         self.__text = text.lstrip("/")
 
     def __str__(self):
@@ -199,6 +225,11 @@ class ResourcePath:
 
 class EndpointAddress:
     def __init__(self, text):
+        if any(ord(character) <= 32 or ord(character) >= 127 for character in str(text)):
+            message = f"address must be printable ASCII, percent-encoded: {text!r}"
+            raise InvalidRequestError(message)
+        if "\\" in str(text):
+            raise InvalidRequestError(f"address must not contain backslashes: {text!r}")
         parsed = urlparse(str(text))
         if parsed.scheme not in ("http", "https") or not parsed.hostname:
             raise InvalidRequestError(f"address must be an http or https URL with a host: {text!r}")
@@ -235,6 +266,22 @@ class EndpointAddress:
         return hash(self.__text)
 
 
+def contains_lone_surrogate(value):
+    pending = [value]
+    while pending:
+        current = pending.pop()
+        if isinstance(current, str) and any(
+            0xD800 <= ord(character) <= 0xDFFF for character in current
+        ):
+            return True
+        if isinstance(current, dict):
+            pending.extend(current.keys())
+            pending.extend(current.values())
+        if isinstance(current, (list, tuple)):
+            pending.extend(current)
+    return False
+
+
 class JsonBody:
     def __init__(self, method, payload):
         self.__encoded = self.__encode(HttpMethod(method), payload)
@@ -244,9 +291,11 @@ class JsonBody:
             return None
         if not method.accepts_payload():
             raise InvalidRequestError(f"{method} requests must not carry a JSON payload")
+        if contains_lone_surrogate(payload):
+            raise InvalidRequestError("payload must not contain lone surrogate characters")
         try:
             return json.dumps(payload).encode("utf-8")
-        except (TypeError, ValueError) as error:
+        except (TypeError, ValueError, RecursionError) as error:
             raise InvalidRequestError(f"payload is not JSON serializable: {error}") from error
 
     def is_present(self):
@@ -287,7 +336,7 @@ class StatusCode:
         return 200 <= self.__value < 300
 
     def is_error(self):
-        return self.__value >= 400
+        return not self.is_successful()
 
     def indicates_transient_failure(self):
         return self.__value in TRANSIENT_STATUS_CODES
@@ -390,6 +439,9 @@ class ApiResponse:
         self.__status_code = StatusCode(status_code)
         self.__headers = {str(name).lower(): value for name, value in dict(headers or {}).items()}
         self.__body = body or b""
+        if len(self.__body) > MAX_RESPONSE_BODY_BYTES:
+            message = f"response body exceeds {MAX_RESPONSE_BODY_BYTES} bytes"
+            raise ResponseTooLargeError(message)
 
     @property
     def status_code(self):
@@ -411,7 +463,12 @@ class ApiResponse:
             part.strip().split("=", 1)[0]
             for part in str(self.__headers.get("cache-control", "")).lower().split(",")
         }
-        return bool(directives & {"no-store", "no-cache", "private"})
+        if directives & {"no-store", "no-cache", "private"}:
+            return True
+        if "set-cookie" in self.__headers:
+            return True
+        varied = {part.strip() for part in str(self.__headers.get("vary", "")).split(",")}
+        return "*" in varied
 
     def indicates_transient_failure(self):
         return self.__status_code.indicates_transient_failure()
@@ -424,9 +481,12 @@ class ApiResponse:
         if not self.__body.strip():
             return None
         try:
-            return json.loads(self.__body)
-        except (ValueError, TypeError, UnicodeDecodeError) as error:
+            document = json.loads(self.__body)
+        except (ValueError, TypeError, UnicodeDecodeError, RecursionError) as error:
             raise InvalidJsonError(f"invalid JSON from {address}") from error
+        if contains_lone_surrogate(document):
+            raise InvalidJsonError(f"invalid JSON from {address}")
+        return document
 
     def retry_after_seconds(self):
         raw_value = self.__headers.get("retry-after")
@@ -586,6 +646,8 @@ class RetryPolicy:
         validated_non_negative("jitter", jitter)
         if isinstance(backoff_factor, bool) or not isinstance(backoff_factor, (int, float)):
             raise InvalidRequestError(f"backoff_factor must be a number, got {backoff_factor!r}")
+        if not math.isfinite(backoff_factor):
+            raise InvalidRequestError(f"backoff_factor must be finite, got {backoff_factor!r}")
         if backoff_factor < 1:
             raise InvalidRequestError(f"backoff_factor must be at least 1, got {backoff_factor!r}")
         self.__max_attempts = max_attempts
@@ -609,7 +671,10 @@ class RetryPolicy:
         return self.permits_retry_of(method)
 
     def delay_after(self, attempt, retry_after=None):
-        exponential_delay = self.__base_delay * self.__backoff_factor ** (int(attempt) - 1)
+        try:
+            exponential_delay = self.__base_delay * self.__backoff_factor ** (int(attempt) - 1)
+        except OverflowError:
+            exponential_delay = self.__max_delay
         delay = min(exponential_delay, self.__max_delay)
         if retry_after is not None:
             delay = max(delay, min(retry_after, self.__max_delay))

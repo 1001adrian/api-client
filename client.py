@@ -25,6 +25,7 @@ from domain import RequestBody
 from domain import RequestExecution
 from domain import ResourcePath
 from domain import ResponseRepository
+from domain import ResponseTooLargeError
 from domain import RetryDecision
 from domain import RetryPolicy
 from domain import RetryService
@@ -73,6 +74,7 @@ __all__ = [
     "ResourcePath",
     "Response",
     "ResponseRepository",
+    "ResponseTooLargeError",
     "RetryDecision",
     "RetryPolicy",
     "RetryService",

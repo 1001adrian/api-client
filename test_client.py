@@ -15,12 +15,15 @@ from client import InvalidJsonError
 from client import InvalidRequestError
 from client import NetworkError
 from client import Response
+from client import ResponseTooLargeError
 from client import RetryPolicy
 
 
 class FakeApiHandler(BaseHTTPRequestHandler):
     counters = {}
     counters_lock = threading.Lock()
+    redirect_target = None
+    received_headers = {}
 
     @classmethod
     def reset_counters(cls):
@@ -91,6 +94,23 @@ class FakeApiHandler(BaseHTTPRequestHandler):
         if route == "/counted":
             self.__send_json(200, {"calls": call_number})
             return
+        if route == "/redirect-cross":
+            self.__send_redirect(f"{self.redirect_target}/landing")
+            return
+        if route == "/redirect-same":
+            self.__send_redirect("/echo")
+            return
+        if route in ("/redirect-loop", "/redirect-file"):
+            location = "/redirect-loop" if route == "/redirect-loop" else "file:///etc/passwd"
+            self.__send_redirect(location)
+            return
+        if route == "/landing":
+            FakeApiHandler.received_headers = dict(self.headers)
+            self.__send_json(200, {"landed": True})
+            return
+        if route == "/big":
+            self.__send_big()
+            return
         if route == "/echo":
             received = None
             if raw_body:
@@ -102,10 +122,32 @@ class FakeApiHandler(BaseHTTPRequestHandler):
                     "received": received,
                     "content_type": self.headers.get("Content-Type"),
                     "x_test": self.headers.get("X-Test"),
+                    "authorization_received": self.headers.get("Authorization") is not None,
                 },
             )
             return
         self.__send_json(200, {"id": 1, "title": "hello"})
+
+    def __send_redirect(self, location):
+        try:
+            self.send_response(302)
+            self.send_header("Location", location)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+
+    def __send_big(self):
+        chunk = b"x" * 65536
+        try:
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(11 * 1024 * 1024))
+            self.end_headers()
+            for _ in range(11 * 16):
+                self.wfile.write(chunk)
+        except (BrokenPipeError, ConnectionResetError):
+            pass
 
     def __send_json(self, status, document, extra_headers=None):
         body = json.dumps(document).encode("utf-8")
@@ -261,6 +303,40 @@ class TestApiClientWithFakeServer(unittest.TestCase):
         with self.assertRaises(InvalidJsonError):
             self.make_client().get_json("/invalid-json")
         self.assertEqual(FakeApiHandler.calls_to("/invalid-json"), 1)
+
+    def test_cross_origin_redirect_strips_credentials(self):
+        other = ThreadingHTTPServer(("127.0.0.1", 0), FakeApiHandler)
+        other.daemon_threads = True
+        threading.Thread(target=other.serve_forever, daemon=True).start()
+        FakeApiHandler.redirect_target = f"http://127.0.0.1:{other.server_address[1]}"
+        FakeApiHandler.received_headers = {}
+        try:
+            client = self.make_client(
+                headers={"Authorization": "Bearer token", "Cookie": "session=abc"}
+            )
+            self.assertEqual(client.get_json("/redirect-cross"), {"landed": True})
+        finally:
+            FakeApiHandler.redirect_target = None
+            other.shutdown()
+            other.server_close()
+        self.assertNotIn("Authorization", FakeApiHandler.received_headers)
+        self.assertNotIn("Cookie", FakeApiHandler.received_headers)
+
+    def test_same_origin_redirect_keeps_credentials(self):
+        client = self.make_client(headers={"Authorization": "Bearer token"})
+        document = client.get_json("/redirect-same")
+        self.assertTrue(document["authorization_received"])
+
+    def test_redirect_loop_and_foreign_scheme_surface_as_status_error(self):
+        client = self.make_client()
+        for route in ("/redirect-loop", "/redirect-file"):
+            with self.assertRaises(HttpStatusError) as raised:
+                client.get_json(route)
+            self.assertEqual(raised.exception.status_code, 302)
+
+    def test_oversized_response_body_is_rejected(self):
+        with self.assertRaises(ResponseTooLargeError):
+            self.make_client().get_json("/big")
 
     def test_connection_refused_raises_network_error(self):
         probe = socket.socket()
@@ -471,6 +547,82 @@ class TestRetryAndValidationWithFakeTransport(unittest.TestCase):
             RetryPolicy(max_attempts=0)
         self.assertEqual(transport.requests, [])
 
+    def test_transient_mutation_failure_invalidates_cached_get(self):
+        transport = ScriptedTransport(
+            [
+                json_response(200, {"id": 1, "title": "before"}),
+                json_response(500, {"error": "boom"}),
+                json_response(200, {"id": 1, "title": "after"}),
+            ]
+        )
+        client = self.make_client(
+            transport, cache_ttl=60, retry_policy=RetryPolicy(max_attempts=1)
+        )
+        self.assertEqual(client.get_json("/things/1"), {"id": 1, "title": "before"})
+        with self.assertRaises(HttpStatusError):
+            client.put_json("/things/1", {"title": "after"})
+        self.assertEqual(client.get_json("/things/1"), {"id": 1, "title": "after"})
+        self.assertEqual(
+            [request.method for request in transport.requests],
+            ["GET", "PUT", "GET"],
+        )
+
+    def test_unhandled_redirect_status_is_an_error_not_none(self):
+        transport = ScriptedTransport([Response(302, {}, b"")])
+        with self.assertRaises(HttpStatusError) as raised:
+            self.make_client(transport).get_json("/things/1")
+        self.assertEqual(raised.exception.status_code, 302)
+
+    def test_vary_star_and_set_cookie_responses_are_not_cached(self):
+        transport = ScriptedTransport(
+            [
+                json_response(200, {"id": 1}, {"Vary": "*"}),
+                json_response(200, {"id": 2}, {"Set-Cookie": "session=abc"}),
+                json_response(200, {"id": 3}),
+            ]
+        )
+        client = self.make_client(transport, cache_ttl=60)
+        self.assertEqual(client.get_json("/things/1"), {"id": 1})
+        self.assertEqual(client.get_json("/things/1"), {"id": 2})
+        self.assertEqual(client.get_json("/things/1"), {"id": 3})
+        self.assertEqual(len(transport.requests), 3)
+
+    def test_deep_and_surrogate_json_documents_are_typed_errors(self):
+        deep = Response(200, {}, b"[" * 20000 + b"]" * 20000)
+        with self.assertRaises(InvalidJsonError):
+            self.make_client(ScriptedTransport([deep])).get_json("/things/1")
+        surrogate = Response(200, {}, b'{"title": "bad\\ud800x"}')
+        with self.assertRaises(InvalidJsonError):
+            self.make_client(ScriptedTransport([surrogate])).get_json("/things/1")
+
+    def test_validation_rejects_escapes_non_finite_and_unencodable_inputs(self):
+        transport = ScriptedTransport([])
+        client = self.make_client(transport)
+        for bad_path in ("../admin", "%2e%2e/admin", "..%2fadmin", "a\\b", "x#frag", "/usuários"):
+            with self.assertRaises(InvalidRequestError):
+                client.get_json(bad_path)
+        with self.assertRaises(InvalidRequestError):
+            client.get_json("/things/1", headers={"X-Test": "valor-🔑"})
+        for bad_timeout in (float("nan"), float("inf"), 90000):
+            with self.assertRaises(InvalidRequestError):
+                client.get_json("/things/1", timeout=bad_timeout)
+        with self.assertRaises(InvalidRequestError):
+            RetryPolicy(base_delay=float("nan"))
+        with self.assertRaises(InvalidRequestError):
+            RetryPolicy(backoff_factor=float("inf"))
+        with self.assertRaises(InvalidRequestError):
+            ApiClient("https://example.test", transport=transport, cache_ttl=float("inf"))
+        deep_payload = current = []
+        for _ in range(20000):
+            child = []
+            current.append(child)
+            current = child
+        with self.assertRaises(InvalidRequestError):
+            client.post_json("/things", deep_payload)
+        with self.assertRaises(InvalidRequestError):
+            client.post_json("/things", {"title": "bad\ud800x"})
+        self.assertEqual(transport.requests, [])
+
     def test_typed_errors_share_api_error_base(self):
         error_types = (
             NetworkError,
@@ -478,6 +630,7 @@ class TestRetryAndValidationWithFakeTransport(unittest.TestCase):
             HttpStatusError,
             InvalidJsonError,
             InvalidRequestError,
+            ResponseTooLargeError,
         )
         for error_type in error_types:
             self.assertTrue(issubclass(error_type, ApiError))
